@@ -13,7 +13,7 @@ from .detector import DITCH, SHAPES
 from .relief import MARGIN, Area
 from .tiles import DownloadError
 
-PIECE = 5000        # m: large areas are scanned in squares cut along a fixed grid
+PIECE = 5000        # m: larger areas are scanned in parts of at most this size
 CONTENT = 1         # what a finished piece holds; pieces kept from an earlier version of the scanner are scanned again
 STEPS = {"terrain": 0.4, "search": 0.6}         # steps of the work on a piece and their share of the bar
 KINDS = *SHAPES, DITCH
@@ -37,10 +37,10 @@ def box_of(commune):
 
 
 def pieces(box, commune=None):
-    """The rectangle, cut along the 5 km lines of the map, row by row from the north-west; of a commune, only what holds a part of it."""
+    """The rectangle, cut into equal parts, row by row from the north-west; of a commune, only what holds a part of it."""
     west, south, east, north = box
-    xs = [west, *range((west // PIECE + 1) * PIECE, east, PIECE), east]
-    ys = [south, *range((south // PIECE + 1) * PIECE, north, PIECE), north]
+    cut = lambda a, b, n: [a + 2 * round((b - a) * i / n / 2) for i in range(n + 1)]
+    xs, ys = cut(west, east, math.ceil((east - west) / PIECE)), cut(south, north, math.ceil((north - south) / PIECE))
     whole = [(a, c, b, d) for c, d in reversed(list(zip(ys, ys[1:]))) for a, b in zip(xs, xs[1:])]
     return [part for part in (record.part_in(commune.rings, *p) for p in whole) if part] if commune else whole
 

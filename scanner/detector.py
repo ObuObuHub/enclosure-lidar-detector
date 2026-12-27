@@ -21,6 +21,7 @@ DITCH = "ditch"
 SEE = 96                        # cells across that the first network sees
 EDGE = 31                       # cells around them that its input is worked out from
 STEP = 8                        # cells between two neighbouring windows
+EFFORT = 0.38, 0.25, 0.19, 0.12, 0.06   # share of the first network's work that each size of cell takes
 CLOSER, AROUND = 192, 47        # the same two for the second network
 CUT = 336                       # cells cut out for the second network
 UNIT = 0.005                    # m, heights cut out are rounded to this
@@ -169,9 +170,9 @@ class Detector:
 
         `corner` is the position of the north-western corner on the map (east, north, whole even metres). With it the windows keep to fixed
         lines of the map, so a place is judged alike whatever the borders of the scan."""
-        found = self._propose(z, measured, corner, lambda share: report(0.4 * share))
-        found = self._look(z, found, lambda share: report(0.4 + 0.45 * share))
-        ditches = self._ditches(z, measured, corner)
+        found = self._propose(z, measured, corner, lambda share: report(0.65 * share))
+        found = self._look(z, found, lambda share: report(0.65 + 0.05 * share))
+        ditches = self._ditches(z, measured, corner, lambda share: report(0.7 + 0.3 * share))
         report(1.0)
         return [(x, y, SEE / 8 * cell, SHAPES[k], score) for k, places in enumerate(found) for x, y, cell, score in places] + ditches
 
@@ -189,9 +190,11 @@ class Detector:
         found = [[], [], []]
         for step, cell in enumerate(CELLS):
             part, right, down = _on_lines(z.shape, corner, int(STEP * cell * (1 if STEP * cell % 2 == 0 else 2)))
-            for k, places in enumerate(self._search(_in_cells(z[part], cell), _in_cells(measured[part].astype(np.float32), cell), cell)):
+            before = sum(EFFORT[:step])
+            for k, places in enumerate(self._search(_in_cells(z[part], cell), _in_cells(measured[part].astype(np.float32), cell), cell,
+                                                    lambda share: report(before + EFFORT[step] * share))):
                 found[k] += [(x + right, y + down, cell, score) for x, y, cell, score in places]
-            report((step + 1) / len(CELLS))
+            report(before + EFFORT[step])
         out = []
         for places, floor in zip(found, self.recipe["floor"]):
             kept = []                                            # seen at several sizes or from several windows: only the best
@@ -201,13 +204,17 @@ class Detector:
             out.append([[round(x), round(y), cell, round(score, 3)] for x, y, cell, score in kept if round(score, 3) >= floor])
         return out
 
-    def _search(self, z, measured, cell):
+    def _search(self, z, measured, cell, report):
         h, w = z.shape
         if min(h, w) < SEE:
             return [], [], []
         ground = F.pad(torch.from_numpy(np.ascontiguousarray(z - np.median(z), np.float32)).to(self.device)[None, None], (EDGE,) * 4, mode="replicate")
         x = raised(ground)
-        score = (sum(net.everywhere(x) for net in self.first) / len(self.first)).cpu().numpy()
+        score = 0.0
+        for n, net in enumerate(self.first):
+            score = score + net.everywhere(x)
+            report((n + 1) / len(self.first) / 3)
+        score = (score / len(self.first)).cpu().numpy()
         rows, cols = score.shape[1:]
         score[:, F.avg_pool2d(torch.from_numpy(np.ascontiguousarray(measured))[None, None], SEE, STEP)[0, 0].numpy()[:rows, :cols] < 0.9] = -99
         most = max(6, int(4 * (rows * STEP * cell) * (cols * STEP * cell) / 1e6))
@@ -223,17 +230,17 @@ class Detector:
         r, c = STEP * np.array([a for a, _ in order]), STEP * np.array([b for _, b in order])
         cut = lambda rr, cc: torch.stack([ground[0, 0, a:a + SEE + 2 * EDGE, b:b + SEE + 2 * EDGE] for a, b in zip(rr.tolist(), cc.tolist())])[:, None]
         best, br, bc = np.full((len(order), 3), -99.0), np.repeat(r[:, None], 3, 1), np.repeat(c[:, None], 3, 1)
-        for a, b in (0, 0), (-4, 0), (4, 0), (0, -4), (0, 4):   # the middle may lie between two windows
+        for n, (a, b) in enumerate([(0, 0), (-4, 0), (4, 0), (0, -4), (0, 4)]):     # the middle may lie between two windows
             rr, cc = np.clip(r + a, 0, h - SEE), np.clip(c + b, 0, w - SEE)
-            v = self._judge(cut(rr, cc), 1)
+            v = self._judge(cut(rr, cc), 1, lambda share: report(1 / 3 + 2 / 3 * (n + share) / 13))
             t = v > best
             best[t], br[t], bc[t] = v[t], np.repeat(rr[:, None], 3, 1)[t], np.repeat(cc[:, None], 3, 1)[t]
         spots = [sorted({(int(br[n, k]), int(bc[n, k])) for n, key in enumerate(order) if k in windows[key]}) for k in range(3)]
         every = sorted(set().union(*spots))
-        v = dict(zip(every, self._judge(cut(np.array([a for a, _ in every]), np.array([b for _, b in every])), 8)))
+        v = dict(zip(every, self._judge(cut(np.array([a for a, _ in every]), np.array([b for _, b in every])), 8, lambda share: report(1 / 3 + 2 / 3 * (5 + 8 * share) / 13))))
         return [[((b + SEE // 2) * cell, (a + SEE // 2) * cell, cell, float(v[a, b][k])) for a, b in spots[k]] for k in range(3)]
 
-    def _judge(self, windows, turns):
+    def _judge(self, windows, turns, report):
         """Mean answer of the first networks in 1 or 8 positions of each window."""
         out = []
         for i in range(0, len(windows), 192):
@@ -241,6 +248,7 @@ class Detector:
             for q in range(turns):
                 x = raised(_turned(part, q % 4, q >= 4))
                 total = total + sum(net(x) for net in self.first)
+                report(min(1.0, (i + len(part) * (q + 1) / turns) / len(windows)))
             out.append(total / (len(self.first) * turns))
         return torch.cat(out).cpu().numpy()
 
@@ -269,9 +277,9 @@ class Detector:
                 for k, (places, (a, b, c)) in enumerate(zip(found, self.recipe["join"]))]
 
     # ── circular ditches ─────────────────────────────────────────────────────────────────────────────────────────
-    def _ditches(self, z, measured, corner):
+    def _ditches(self, z, measured, corner, report):
         part, right, down = _on_lines(z.shape, corner, 8)
-        circles = _circles(z[part], measured[part], self.device)
+        circles = _circles(z[part], measured[part], self.device, report)
         if not len(circles):
             return []
         circles[:, :2] += right, down
@@ -288,10 +296,10 @@ class Detector:
 RADII, WIDTHS, WAYS = 30 * 1.1 ** np.arange(23), (4.0, 8.0, 16.0), 24      # m, m, directions
 
 
-def _curvature(z):
+def _curvature(z, report):
     """For each width, the curvature of the ground (xx, xy, yy), divided by what is usual around."""
     out = []
-    for width in WIDTHS:
+    for n, width in enumerate(WIDTHS):
         s = width / 2
         h = int(math.ceil(3.5 * s))
         x = torch.arange(-h, h + 1, dtype=torch.float32)
@@ -303,22 +311,24 @@ def _curvature(z):
         e, w = (3 * a * a + 3 * c * c + 2 * a * c + 4 * b * b) / 8, int(min(121, 8 * 2 * s * 2 + 1)) // 2 * 2 + 1
         e = F.avg_pool2d(F.avg_pool2d(F.pad(e, (w // 2,) * 4, mode="replicate"), (w, 1), 1), (1, w), 1)
         out.append(torch.cat([a, b, c], 1)[0] / (e[0].sqrt() + 0.012))
+        report(sum(WIDTHS[:n + 1]) / sum(WIDTHS))
     return out
 
 
 @torch.no_grad()
-def _circles(z, measured, where, per_km2=15, floor=0.9, step=4):
+def _circles(z, measured, where, report, per_km2=15, floor=0.9, step=4):
     """Circles of ditch, the clearest first: [x, y, radius, score], in m."""
     h, w = z.shape
     if min(h, w) < SEE:
         return np.zeros((0, 4))
-    maps = _curvature(torch.from_numpy(np.ascontiguousarray(z - np.median(z), np.float32)).to(where)[None, None])
+    maps = _curvature(torch.from_numpy(np.ascontiguousarray(z - np.median(z), np.float32)).to(where)[None, None], lambda share: report(0.6 * share))
     reach = int(max(RADII) * 1.07 / 2 + 2.3 * max(WIDTHS) / 2) + 2
     rows, cols = torch.arange(step // 2, h, step, device=where), torch.arange(step // 2, w, step, device=where)
     known = F.avg_pool2d(F.pad(torch.from_numpy(measured.astype(np.float32)).to(where)[None, None], (30,) * 4), 61, 1)[0, 0][rows][:, cols] > 0.8
     nh, nw, ph, pw = len(rows), len(cols), -(h + 2 * reach) % step + step, -(w + 2 * reach) % step + step
     total = {}
-    for u in np.arange(WAYS) * 2 * math.pi / WAYS:
+    for n, u in enumerate(np.arange(WAYS) * 2 * math.pi / WAYS):
+        report(0.6 + 0.4 * n / WAYS)
         cos, sin = math.cos(u), math.sin(u)
         for i, width in enumerate(WIDTHS):
             xx, xy, yy = maps[i]

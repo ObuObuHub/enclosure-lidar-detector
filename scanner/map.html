@@ -132,6 +132,7 @@ html, body { height: 100%; margin: 0; overflow: hidden; }
   </aside>
 </div>
 <script>
+const SOURCE = '<!doctype html>\n' + document.documentElement.outerHTML;      // the page as it came, to be saved as a file
 (function () {
 'use strict';
 /*GROUND*/
@@ -211,7 +212,14 @@ const TILES = {
 };
 const map = L.map('map', {zoomControl: false, maxZoom: 20, zoomSnap: .25, attributionControl: false});
 L.control.attribution({position: 'bottomleft', prefix: false}).addTo(map); L.control.scale({imperial: false, position: 'bottomleft'}).addTo(map); L.control.zoom({position: 'bottomright', zoomInTitle: '', zoomOutTitle: ''}).addTo(map);
-if (location.protocol !== 'file:') L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {attribution: '© OpenStreetMap contributors', maxZoom: 20, maxNativeZoom: 19, referrerPolicy: 'strict-origin-when-cross-origin'}).addTo(map);
+// OpenStreetMap asks to be told which site shows its map; a page opened from a notebook tells it only if asked to
+const Streets = L.TileLayer.extend({createTile(at, done) {
+  const tile = L.DomUtil.create('img');
+  tile.alt = ''; tile.onload = () => { URL.revokeObjectURL(tile.src); done(null, tile); }; tile.onerror = () => done(new Error('tile'), tile);
+  fetch(this.getTileUrl(at), {referrer: location.origin + '/', referrerPolicy: 'strict-origin-when-cross-origin'}).then(r => r.ok ? r.blob() : Promise.reject(new Error(r.status))).then(b => { tile.src = URL.createObjectURL(b); }).catch(e => done(e, tile));
+  return tile;
+}});
+if (location.protocol !== 'file:') new Streets('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {attribution: '© OpenStreetMap contributors', maxZoom: 20, maxNativeZoom: 19}).addTo(map);
 const web = t => new (L.TileLayer.extend({getTileUrl(c) { return t.address(this._getZoomForUrl(), c.x, c.y); }}))('', {attribution: t.credit, maxZoom: 20, tileSize: t.side, zoomOffset: 1 - t.side / 256, maxNativeZoom: t.deepest + t.side / 256 - 1, zIndex: 2});
 const blobs = DATA.parts.map(p => URL.createObjectURL(new Blob([bytes(p.relief)], {type: 'image/webp'}))), ground = {relief: L.layerGroup(DATA.parts.map((p, i) => L.imageOverlay(blobs[i], p.bounds, {alt: ''})), {attribution: TILES.relief.credit}), photo: web(TILES.photo), old: web(TILES.old)};
 const frame = L.featureGroup(DATA.outline.map(r => L.polygon(r, {color: '#1f282d', weight: 2, dashArray: '6 5', fill: false, interactive: false}))).addTo(map);
@@ -346,10 +354,9 @@ function give(content, name) {
   const a = el('a', {download: name, href: URL.createObjectURL(content)});
   document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 60000);
 }
-const page = window.PAGE ? async () => window.PAGE : location.protocol !== 'file:' ? async () => (await fetch(location.href)).text() : null;
 $('files').firstChild.textContent = TEXT.download;
-$('files').lastChild.append(...Object.keys(TEXT.files).filter(k => DATA.files[k] || k === 'html' && page).map(k => button(async () => {
-  $('files').open = false; give(new Blob([k === 'html' ? await page() : bytes(DATA.files[k])], {type: 'application/octet-stream'}), `enclosures_${slug}.${k}`);
+$('files').lastChild.append(...Object.keys(TEXT.files).filter(k => DATA.files[k] || k === 'html' && location.protocol !== 'file:').map(k => button(() => {
+  $('files').open = false; give(new Blob([k === 'html' ? SOURCE : bytes(DATA.files[k])], {type: 'application/octet-stream'}), `enclosures_${slug}.${k}`);
 }, {}, TEXT.files[k])));
 document.addEventListener('click', e => { if (!$('files').contains(e.target)) $('files').open = false; });
 

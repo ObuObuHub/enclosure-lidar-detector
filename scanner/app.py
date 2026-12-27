@@ -20,7 +20,7 @@ from .tiles import Tiles
 HERE = os.path.dirname(os.path.abspath(__file__))
 SIZES = [1, 2, 3, 5, 10]
 PART = 3 << 20              # bytes of a page handed over at a time: a notebook passes little more in one answer
-PACE = {"cuda": 0.25, "mps": 0.6, "cpu": 4.0}      # seconds a km2 of terrain takes, its margin included; "cpu" on the two cores of a free notebook
+PACE = {"cuda": 0.25, "mps": 0.6, "cpu": 10.0}     # seconds a km2 of terrain takes, its margin included; "cpu" on the two cores of a free notebook
 CALLS = "area locate bring cut earlier start again look stop page".split()
 
 

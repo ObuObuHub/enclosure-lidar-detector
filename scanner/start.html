@@ -225,13 +225,14 @@ async function ended(own, r) {
       parts.push(bytes); at = got.next; size = got.size;
     }
   } catch (e) { console.error(e); return own === scan && show(alarm(TEXT.lost)); }
-  const file = new Blob(parts, {type: 'text/html;charset=utf-8'}), page = await file.text(), address = URL.createObjectURL(file);
-  show(button(TEXT.open, () => {
-    if (window.open(address, '_blank')) return;
+  const file = new Blob(parts, {type: 'text/html;charset=utf-8'}), page = await file.text(), address = URL.createObjectURL(file), open = button(TEXT.open, () => {
+    show(open);
+    if (window.open(address, '_blank') || !navigator.userActivation?.isActive) return;      // Chrome gives nothing back, but the click has been used up
     const tab = window.open('', '_blank');              // Safari opens no address made in a notebook, but lets the page be written into a new tab
     if (!tab) return $('say').append(alarm(TEXT.blocked));
-    tab.PAGE = page; tab.document.write(page); tab.document.close();
-  }, {class: 'main'}));
+    tab.document.write(page); tab.document.close();
+  }, {class: 'main'});
+  show(open);
 }
 
 // ── the first view ──
