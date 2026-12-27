@@ -1,0 +1,250 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Enclosure scanner</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Barlow+Semi+Condensed:wght@400;500;600&display=swap">
+<style>/*STYLE*/</style>
+<style>
+:root { --ink: #1f282d; --soft: #56626a; --line: #d3d8d8; --edge: #98a3a8; --shade: #f3f5f4; --bank: #bf451c; --ditch: #2f56ad; --alarm: #a3123a; }
+body { margin: 0; background: #fff; }
+#app { box-sizing: border-box; display: grid; grid-template-columns: 320px minmax(0, 1fr); gap: 0 20px; height: 480px; padding: 14px; color: var(--ink); background: #fff; font: 17px/1.4 "Barlow Semi Condensed", "Avenir Next Condensed", "Roboto Condensed", system-ui, sans-serif; }
+#app.window { height: 100vh; height: 100dvh; }
+#app * { box-sizing: border-box; }
+#app p, #app h1, #app h2 { margin: 0; font: inherit; color: inherit; }
+#app [hidden] { display: none !important; }
+#app :focus-visible { outline: 3px solid var(--ditch); outline-offset: 2px; }
+#app button, #app input { font: inherit; color: inherit; height: 44px; border: 1px solid var(--edge); border-radius: 4px; background: #fff; }
+#app button { font-weight: 500; cursor: pointer; padding: 0 14px; white-space: nowrap; }
+#app button.main { background: var(--bank); border-color: var(--bank); color: #fff; font-weight: 600; font-size: 19px; height: 50px; width: 100%; }
+#app button:disabled { opacity: .4; cursor: default; }
+#app button.link { border: 0; padding: 0; height: 36px; background: none; color: var(--ditch); font-weight: 400; text-decoration: underline; text-underline-offset: 2px; }
+#side { display: flex; flex-direction: column; min-height: 0; gap: 14px; }
+#find { display: flex; gap: 8px; }
+#find input { flex: 1; min-width: 0; padding: 0 12px; }
+#map { border-radius: 6px; background: #e7ebea; font: inherit; z-index: 0; cursor: crosshair; }
+.leaflet-container .leaflet-control-attribution { font-size: 11px; }
+#sizes { display: flex; flex-wrap: wrap; gap: 6px; }
+#app #sizes button { height: 38px; padding: 0 11px; border-radius: 19px; border-color: var(--line); }
+#app #sizes button[aria-checked=true] { background: var(--ink); border-color: var(--ink); color: #fff; }
+#app h1 { font-size: 24px; line-height: 1.15; font-weight: 600; text-wrap: balance; }
+.about { color: var(--soft); }
+.bar { height: 8px; border-radius: 4px; background: var(--line); overflow: hidden; margin-top: 8px; }
+.bar i { display: block; height: 100%; background: var(--bank); transition: width .5s linear; }
+.counts { display: flex; flex-wrap: wrap; gap: 4px 18px; font-size: 19px; }
+.counts span { display: flex; align-items: center; gap: 7px; }
+.counts i { width: 15px; height: 15px; border-radius: 50%; border: 3px solid; box-shadow: 0 0 0 1px var(--ink); }
+.pair { display: grid; gap: 8px; }
+.alarm { color: var(--alarm); }
+#earlier { overflow-y: auto; min-height: 0; border-top: 1px solid var(--line); }
+#earlier h2 { font-weight: 600; padding: 10px 0 2px; }
+#app #earlier button { display: flex; justify-content: space-between; gap: 12px; width: 100%; height: auto; min-height: 40px; padding: 6px 0; border: 0; border-radius: 0; text-align: left; font-weight: 400; white-space: normal; }
+#earlier span { color: var(--soft); white-space: nowrap; }
+@media (max-width: 700px) {
+  #app, #app.window { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto; gap: 12px; height: auto; padding: 10px; }
+  #side { display: contents; }
+  #find { order: 0; }
+  #map { order: 1; height: 260px; }
+  #say, #earlier { order: 2; }
+  #app.window #map { height: 46vh; }
+}
+@media (prefers-reduced-motion: reduce) { .bar i { transition: none; } }
+#say { display: grid; gap: 14px; }
+</style>
+<script>/*LEAFLET*/</script>
+</head>
+<body>
+<div id="app">
+  <div id="side">
+    <form id="find" role="search"><input id="place" type="search" autocomplete="off"><button></button></form>
+    <div id="say"></div>
+    <div id="earlier" hidden></div>
+  </div>
+  <div id="map"></div>
+</div>
+<script>
+(function () {
+'use strict';
+const SETUP = /*SETUP*/, notebook = SETUP.mode === 'colab';
+const TEXT = {
+  locale: 'en-GB', place: 'Village, town or coordinates', find: 'Search', size: 'Size of the area', km: '{k} km', commune: 'Commune', scan: 'Scan', stop: 'Stop', stopping: 'Stopping', resume: 'Continue', again: 'Try again', fresh: 'New scan', open: 'Open the map',
+  own: 'Scan my own terrain model', earlier: 'Earlier scans', square: '{k} × {k} km', cover: '{a} km²', whole: 'whole commune, {a} km²', wholeShort: 'whole commune', lidar: 'LiDAR {a}', cell: '{a}\u00a0m', cells: '{a}\u00a0m, in places {b}\u00a0m',
+  under: 'less than a minute', minutes: 'about {m} min', hours: 'about {h} hours', left: '{time} left', here: 'Selected area', steps: {terrain: 'Reading the terrain', search: 'Searching'}, making: 'Preparing the map',
+  levels: {strong: 'strong', medium: 'medium', weak: 'weak'}, none: 'No enclosures found.', partly: 'Stopped before the whole area was scanned.', nodata: '{a} of {b} km² have no terrain data.', failed: '{a} of {b} km² could not be downloaded.',
+  notFound: 'No place called “{q}” was found in Romania.', searchDown: 'The place search is not answering. Tap the map instead.', outside: 'There is no terrain data outside Romania.', reading: 'Reading {name}', cutting: 'Preparing the terrain', guessed: 'The file does not name its coordinate system; read as Stereo 70.',
+  slow: 'Running without a graphics card. For a faster scan choose Runtime, Change runtime type, T4 GPU.', blocked: 'The browser blocked the new tab. Allow pop-ups for this page, then open the map again.',
+  lost: 'The scanner is not answering. If the notebook was disconnected, choose Runtime, Run all.', broke: 'The scan stopped because of an error: {e}'
+};
+const LEVELS = {strong: '#ffe100', medium: '#ffffff', weak: '#9fdc9f'};
+const fill = (s, o) => s.replace(/\{(\w+)\}/g, (_, k) => o[k]), num = (v, d = 0) => v.toLocaleString(TEXT.locale, {minimumFractionDigits: d, maximumFractionDigits: d}), $ = id => document.getElementById(id);
+function el(tag, attrs, ...kids) {
+  const e = document.createElement(tag);
+  for (const k in attrs || {}) k === 'on' ? Object.keys(attrs.on).forEach(n => e.addEventListener(n, attrs.on[n])) : e.setAttribute(k, attrs[k]);
+  e.append(...kids.filter(k => k != null && k !== false));
+  return e;
+}
+const button = (text, act, attrs) => el('button', Object.assign({type: 'button', on: {click: act}}, attrs), text), alarm = text => el('p', {class: 'alarm', role: 'alert'}, text), wait = ms => new Promise(go => setTimeout(go, ms));
+async function call(name, args = {}) {
+  if (notebook) {
+    const r = await Promise.race([google.colab.kernel.invokeFunction('scanner', [name, args], {}), wait(90000).then(() => { throw new Error('no answer'); })]);
+    return r.data['application/json'];
+  }
+  const r = await fetch('api/' + name, {method: 'POST', headers: {'X-Scanner': '1'}, body: JSON.stringify(args)});
+  if (!r.ok) throw new Error(r.status);
+  return r.json();
+}
+if (!notebook) $('app').classList.add('window');
+
+// ── the map on which the ground is chosen ──
+const map = L.map('map', {zoomControl: false, maxZoom: 18, zoomSnap: .25, attributionControl: false}).fitBounds([[43.6, 20.2], [48.3, 29.8]]);
+L.control.attribution({prefix: false}).addTo(map); L.control.zoom({position: 'topright', zoomInTitle: '', zoomOutTitle: ''}).addTo(map);
+L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {attribution: '© OpenStreetMap contributors', maxZoom: 18}).addTo(map);
+new ResizeObserver(() => map.invalidateSize({animate: false})).observe($('map'));
+let frame = null;
+function draw(rings, closest = 13.5) {
+  if (frame) frame.remove();
+  frame = rings && L.featureGroup(rings.map(r => L.polygon(r, {color: '#bf451c', weight: 3, fillOpacity: .08, interactive: false}))).addTo(map);
+  if (rings) map.fitBounds(frame.getBounds(), {padding: [24, 24], maxZoom: closest, animate: false});
+}
+
+// ── choosing ──
+let state = 'choose', km = 3, centre = null, mine = null, name = '', about = null, scan = null, turn = 0;
+const resolution = c => { const [a, b] = c.split('+').map(m => num(+m, m % 1 ? 1 : 0)); return fill(b ? TEXT.cells : TEXT.cell, {a, b}); };
+const lasting = m => m < 1 ? TEXT.under : m < 90 ? fill(TEXT.minutes, {m: Math.round(m)}) : fill(TEXT.hours, {h: num(m / 60)});
+const extent = s => s.km ? fill(TEXT.square, {k: num(s.km)}) : fill(s.own ? TEXT.cover : TEXT.whole, {a: num(s.km2, s.km2 < 10 ? 1 : 0)});
+const files = el('input', {type: 'file', multiple: '', accept: '.tif,.tiff,.asc,.prj,.img,.zip', hidden: '', on: {change: () => { const all = [...files.files]; files.value = ''; if (all.length) bring(all); }}});
+const sizes = el('div', {id: 'sizes', role: 'radiogroup', 'aria-label': TEXT.size}, ...[...SETUP.sizes, 'commune'].map(k => button(k === 'commune' ? TEXT.commune : fill(TEXT.km, {k}), () => { km = k; if (centre) pick(centre, name); else choose(); }, {role: 'radio', 'data-km': k})));
+function choose(...news) {
+  state = 'choose'; scan = null; $('find').hidden = false;
+  [...sizes.children].forEach(b => b.setAttribute('aria-checked', b.dataset.km === String(km)));
+  const go = button(TEXT.scan, run, {class: 'main'}); go.disabled = !about;
+  $('say').replaceChildren(...[mine ? null : sizes, about && el('div', {}, el('h1', {}, about.name || TEXT.here), el('p', {class: 'about'}, [extent(about), about.lidar && about.lidar.length && fill(TEXT.lidar, {a: about.lidar.map(resolution).join('; ')}), lasting(about.minutes)].filter(Boolean).join(', '))),
+    ...news, about && notebook && SETUP.slow && about.minutes > 3 ? el('p', {}, TEXT.slow) : null, go, button(TEXT.own, () => files.click(), {class: 'link'}), files].filter(Boolean));
+}
+async function pick(at, label = '') {
+  const own = ++turn;
+  centre = L.latLng(at); mine = about = null; name = label; choose();
+  const r = await call('area', {lat: centre.lat, lon: centre.lng, km}).catch(() => ({error: 'lost'}));
+  if (own !== turn || state !== 'choose') return;
+  if (r.error) { centre = null; draw(null); return choose(alarm(r.error === 'outside' ? TEXT.outside : TEXT.lost)); }
+  about = {...r, km: km === 'commune' ? null : km, name: km === 'commune' ? r.name : label || r.name}; draw(r.outline); choose();
+}
+map.on('click', e => { if (state === 'choose') pick(e.latlng); });
+// 44.0512, 23.5220; 44°03'04.3"N 23°31'19.2"E; Stereo 70 in either order
+async function coordinates(q) {
+  if (!/^[\d\s.,;:°'"′″’”NnEeXxYy=-]+$/.test(q)) return null;
+  const n = (q.includes('.') ? q.match(/\d+(\.\d+)?/g) : q.match(/\d+(,\d+)?/g) || []).map(v => parseFloat(v.replace(',', '.')));
+  const [a, b] = n.length === 6 ? [n[0] + n[1] / 60 + n[2] / 3600, n[3] + n[4] / 60 + n[5] / 3600] : n.length === 4 ? [n[0] + n[1] / 60, n[2] + n[3] / 60] : n.length === 2 ? n : [];
+  if (a > 1e5 && b > 1e5) { const r = await call('locate', {east: a, north: b}); return [r.lat, r.lon]; }
+  return a > 43 && a < 49 && b > 20 && b < 30 ? [a, b] : b > 43 && b < 49 && a > 20 && a < 30 ? [b, a] : null;
+}
+$('place').placeholder = TEXT.place; $('place').setAttribute('aria-label', TEXT.place); $('find').lastElementChild.textContent = TEXT.find;
+$('find').addEventListener('submit', async e => {
+  e.preventDefault();
+  const q = $('place').value.trim(), own = ++turn;
+  if (!q) return;
+  let at = null, label = '';
+  try {
+    at = await coordinates(q);
+    if (!at) {
+      const r = await (await fetch('https://nominatim.openstreetmap.org/search?format=json&limit=1&countrycodes=ro&q=' + encodeURIComponent(q))).json();
+      if (r.length) { at = [+r[0].lat, +r[0].lon]; label = r[0].display_name.split(',')[0]; }
+    }
+  } catch (e) { console.error(e); at = 'down'; }
+  if (own !== turn || state !== 'choose') return;
+  at === 'down' ? choose(alarm(TEXT.searchDown)) : at ? pick(at, label) : choose(alarm(fill(TEXT.notFound, {q})));
+});
+// a terrain model of the user's own: handed over in parts, cut into tiles, then scanned like any other ground
+const bar = share => el('div', {class: 'bar', role: 'progressbar', 'aria-valuemin': 0, 'aria-valuemax': 100, 'aria-valuenow': Math.round(100 * share)}, el('i', {style: `width:${100 * share}%`}));
+async function bring(files) {
+  const own = ++turn, key = Date.now().toString(36), all = files.reduce((n, f) => n + f.size, 0), names = files.length > 1 ? `${files[0].name} +${files.length - 1}` : files[0].name;
+  centre = mine = about = null; draw(null);
+  let sent = 0, part = 1 << 20, r;
+  const read = blob => new Promise((yes, no) => { const f = new FileReader(); f.onload = () => yes(f.result.split(',')[1]); f.onerror = () => no(f.error); f.readAsDataURL(blob); });
+  const busy = (text, share) => $('say').replaceChildren(el('div', {}, el('p', {}, text), bar(share)));
+  try {
+    for (const f of files) for (let at = 0; at < f.size;) {
+      busy(fill(TEXT.reading, {name: names}), sent / all);
+      const now = f.slice(at, at + part);
+      try { r = await call('bring', {key, name: f.name, at, data: await read(now)}); if (r.error) throw new Error(r.error); }
+      catch (e) { if (part <= 1 << 17) throw e; part >>= 1; continue; }                // some notebooks take only small parts
+      if (own !== turn) return;
+      at += now.size; sent += now.size;
+    }
+    do {
+      r = await call('cut', {key});
+      if (own !== turn) return;
+      if (r.wait) { busy(TEXT.cutting, r.share); await wait(500); }
+    } while (r.wait);
+  } catch (e) { console.error(e); return own === turn && choose(alarm(TEXT.lost)); }
+  if (r.error) return choose(alarm(r.error));
+  mine = r; about = {...r, own: true, km: null}; draw(r.outline, 15); choose(r.guessed && el('p', {}, TEXT.guessed));
+}
+
+// ── scanning ──
+const counts = found => el('p', {class: 'counts'}, ...Object.keys(LEVELS).map(l => el('span', {}, el('i', {style: 'border-color:' + LEVELS[l]}), `${found[l] || 0} ${TEXT.levels[l]}`)));
+const heading = () => el('div', {}, el('h1', {}, scan.name || TEXT.here), el('p', {class: 'about'}, extent(scan)));
+async function run() {
+  turn++;
+  begin(await call('start', mine ? {own: mine.id} : {lat: centre.lat, lon: centre.lng, km, name}).catch(() => ({error: 'lost'})));
+}
+function begin(r) {
+  if (r.error) return choose(alarm(r.error === 'lost' ? TEXT.lost : r.error === 'outside' ? TEXT.outside : fill(TEXT.broke, {e: r.error})));
+  scan = r; state = 'scan'; $('find').hidden = true; $('earlier').hidden = true; draw(r.outline, 15); follow(r);
+}
+async function follow(own, misses = 0) {
+  const r = await call('look', {id: own.id}).catch(() => ({error: 'lost'}));
+  if (own !== scan) return;
+  if (r.error) return misses < 5 ? setTimeout(follow, 1500, own, misses + 1) : $('say').replaceChildren(heading(), alarm(r.error === 'lost' ? TEXT.lost : fill(TEXT.broke, {e: r.error})), again(TEXT.again), fresh());
+  const p = r.progress;
+  if (p.state !== 'running') return ended(own, r);
+  const stop = button(own.stopping ? TEXT.stopping : TEXT.stop, () => { own.stopping = true; stop.disabled = true; stop.textContent = TEXT.stopping; call('stop', {id: own.id}).catch(() => {}); });
+  stop.disabled = !!own.stopping;
+  $('say').replaceChildren(heading(), el('div', {}, el('p', {}, TEXT.steps[p.step] + (p.left == null ? '' : ', ' + fill(TEXT.left, {time: lasting(p.left / 60)}))), bar(p.share)), counts(r.found), stop);
+  setTimeout(follow, 800, own);
+}
+const again = text => button(text, async () => begin(await call('again', {id: scan.id}).catch(() => ({error: 'lost'})))), fresh = () => button(TEXT.fresh, first);
+async function ended(own, r) {
+  const p = r.progress, g = r.ground, some = Object.values(r.found).some(Boolean), whole = p.state === 'done';
+  const show = page => $('say').replaceChildren(...[heading(), p.error && alarm(fill(TEXT.broke, {e: p.error})), whole || p.error ? null : el('p', {class: 'alarm'}, TEXT.partly), g.nodata >= .05 && el('p', {}, fill(TEXT.nodata, {a: num(g.nodata, 1), b: num(g.asked)})), g.failed > 0 && alarm(fill(TEXT.failed, {a: num(Math.max(g.failed, .1), 1), b: num(g.asked)})),
+    some || !g.scanned ? counts(r.found) : el('p', {class: 'counts'}, TEXT.none), el('div', {class: 'pair'}, page, whole && !(g.failed > 0) ? null : again(whole || p.error ? TEXT.again : TEXT.resume), fresh())].filter(Boolean));
+  if (!g.scanned) return show(null);
+  if (!notebook) return show(button(TEXT.open, () => window.open('map/' + own.id, '_blank') || (location.href = 'map/' + own.id), {class: 'main'}));
+  // in a notebook the page is brought here first, so that the tab opens at once
+  const parts = [];
+  try {
+    for (let at = 0, size = 1; at < size;) {
+      show(el('div', {}, el('p', {}, TEXT.making), bar(at / size)));
+      const got = await call('page', {id: own.id, start: at});
+      if (own !== scan) return;
+      if (got.error) throw new Error(got.error);
+      const text = atob(got.data), bytes = new Uint8Array(text.length);
+      for (let i = 0; i < text.length; i++) bytes[i] = text.charCodeAt(i);
+      parts.push(bytes); at = got.next; size = got.size;
+    }
+  } catch (e) { console.error(e); return own === scan && show(alarm(TEXT.lost)); }
+  const file = new Blob(parts, {type: 'text/html;charset=utf-8'}), page = await file.text(), address = URL.createObjectURL(file);
+  show(button(TEXT.open, () => {
+    if (window.open(address, '_blank')) return;
+    const tab = window.open('', '_blank');              // Safari opens no address made in a notebook, but lets the page be written into a new tab
+    if (!tab) return $('say').append(alarm(TEXT.blocked));
+    tab.PAGE = page; tab.document.write(page); tab.document.close();
+  }, {class: 'main'}));
+}
+
+// ── the first view ──
+async function first() {
+  turn++; centre = mine = about = null; draw(null); choose();
+  const made = await call('earlier').catch(() => []);
+  if (state !== 'choose' || !made.length) return;
+  $('earlier').replaceChildren(el('h2', {}, TEXT.earlier), ...made.map(s => el('button', {type: 'button', on: {click: async () => begin(await call('again', {id: s.id}).catch(() => ({error: 'lost'})))}},
+    s.name || TEXT.here, el('span', {}, s.km ? fill(TEXT.square, {k: num(s.km)}) : s.own ? '' : TEXT.wholeShort))));
+  $('earlier').hidden = false;
+}
+first();
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,104 @@
+"""The list of places as files: tables, Google Earth, phone GPS, GIS."""
+import csv
+import io
+import json
+import zipfile
+from xml.sax.saxutils import escape
+
+SHAPES = {"ring": "circular enclosure", "semicircle": "semicircular enclosure", "promontory": "promontory enclosure", "ditch": "ring ditch"}
+COLOURS = {"strong": "ff00c8ff", "medium": "ffffffff", "weak": "ffb4b4b4"}
+COLUMNS = ("nr shape other_shapes strength false_alarms_per_100_km2 diameter_m altitude_m lidar lat lon east north crs commune county siruta "
+           "ran_code ran_name ran_distance_m").split()
+
+
+def resolution(cell):
+    """"1+5" -> "1 m, in places 5 m"."""
+    return cell and ", in places ".join(f"{m} m" for m in cell.split("+"))
+
+
+def record(p):
+    """Everything known about a place. False alarms are the signals at least as strong as this one on ground without known sites.
+    `diameter_m` is that of the circle or window in which the place was seen, not a measurement. East and north are in Stereo 70, or in the
+    system of the user's own terrain, which `crs` names; RAN is the National Archaeological Record of Romania."""
+    site = p["site"] or {}
+    return dict(zip(COLUMNS, (p["id"], SHAPES[p["shape"]], ", ".join(SHAPES[s] for s in p["also"]), p["level"], round(100 * p["rate"], 1), 2 * p["radius"], p["altitude"],
+                              resolution(p["lidar"]), p["lat"], p["lon"], p["x"], p["y"], p["crs"], p["commune"], p["county"], p["siruta"],
+                              site.get("code"), site.get("name"), site.get("distance"))))
+
+
+def _line(p):
+    site = p["site"]
+    return f"{SHAPES[p['shape']]}, {p['level']} signal, about {2 * p['radius']} m across" + (f". LiDAR {resolution(p['lidar'])}" if p["lidar"] else "") + (
+        f". RAN {site['code']} {site['name']}" if site else "")
+
+
+def table(places):
+    """CSV."""
+    out = io.StringIO()
+    w = csv.writer(out, lineterminator="\n")
+    w.writerow(COLUMNS)
+    w.writerows(record(p).values() for p in places)
+    return out.getvalue()
+
+
+def excel(places):
+    """The table for Excel, whose reading of CSV depends on the language of the computer."""
+    main, doc, pack = ("http://schemas.openxmlformats.org/" + s for s in ("spreadsheetml/2006/main", "officeDocument/2006/relationships", "package/2006/"))
+    rows = [COLUMNS] + [["" if v is None else v for v in record(p).values()] for p in places]
+    letter = [chr(65 + i) for i in range(len(COLUMNS))]
+
+    def cell(v, i, r):
+        if v == "":
+            return ""
+        if isinstance(v, (int, float)):
+            return f'<c r="{letter[i]}{r}"><v>{v}</v></c>'
+        return f'<c r="{letter[i]}{r}" t="inlineStr"{"" if r > 1 else " s=" + chr(34) + "1" + chr(34)}><is><t>{escape(v)}</t></is></c>'
+
+    wide = "".join(f'<col min="{i + 1}" max="{i + 1}" width="{min(50, 3 + max(len(str(r[i])) for r in rows))}" customWidth="1"/>' for i in range(len(COLUMNS)))
+    body = "".join(f'<row r="{r}">{"".join(cell(v, i, r) for i, v in enumerate(row))}</row>' for r, row in enumerate(rows, 1))
+    parts = {
+        "[Content_Types].xml": f'<Types xmlns="{pack}content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+                               '<Default Extension="xml" ContentType="application/xml"/>' + "".join(
+                                   f'<Override PartName="/xl/{path}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.{kind}+xml"/>'
+                                   for path, kind in (("workbook", "sheet.main"), ("worksheets/sheet1", "worksheet"), ("styles", "styles"))) + "</Types>",
+        "_rels/.rels": f'<Relationships xmlns="{pack}relationships"><Relationship Id="rId1" Type="{doc}/officeDocument" Target="xl/workbook.xml"/></Relationships>',
+        "xl/workbook.xml": f'<workbook xmlns="{main}" xmlns:r="{doc}"><sheets><sheet name="Enclosures" sheetId="1" r:id="rId1"/></sheets></workbook>',
+        "xl/_rels/workbook.xml.rels": f'<Relationships xmlns="{pack}relationships"><Relationship Id="rId1" Type="{doc}/worksheet" Target="worksheets/sheet1.xml"/>'
+                                      f'<Relationship Id="rId2" Type="{doc}/styles" Target="styles.xml"/></Relationships>',
+        "xl/styles.xml": f'<styleSheet xmlns="{main}"><fonts count="2"><font><sz val="11"/><name val="Calibri"/></font><font><b/><sz val="11"/><name val="Calibri"/></font></fonts>'
+                         '<fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills>'
+                         '<borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count="1"><xf/></cellStyleXfs>'
+                         '<cellXfs count="2"><xf xfId="0"/><xf xfId="0" fontId="1" applyFont="1"/></cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>',
+        "xl/worksheets/sheet1.xml": f'<worksheet xmlns="{main}"><sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews>'
+                                    f"<cols>{wide}</cols><sheetData>{body}</sheetData></worksheet>"}
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
+        for name, text in parts.items():
+            z.writestr(name, '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n' + text)
+    return out.getvalue()
+
+
+def kml(places):
+    style = "".join(f'<Style id="{k}"><IconStyle><color>{c}</color><Icon><href>http://maps.google.com/mapfiles/kml/shapes/placemark_circle.png'
+                    f"</href></Icon></IconStyle></Style>" for k, c in COLOURS.items())
+    marks = "".join(f"<Placemark><name>{p['id']}</name><description>{escape(_line(p))}</description><styleUrl>#{p['level']}</styleUrl>"
+                    f"<Point><coordinates>{p['lon']},{p['lat']}</coordinates></Point></Placemark>\n" for p in places)
+    return f'<?xml version="1.0" encoding="UTF-8"?>\n<kml xmlns="http://www.opengis.net/kml/2.2"><Document><name>Possible enclosures</name>{style}\n{marks}</Document></kml>\n'
+
+
+def gpx(places):
+    marks = "".join(f'<wpt lat="{p["lat"]}" lon="{p["lon"]}"><name>{p["id"]}</name><desc>{escape(_line(p))}</desc></wpt>\n' for p in places)
+    return f'<?xml version="1.0" encoding="UTF-8"?>\n<gpx version="1.1" creator="enclosure-scanner" xmlns="http://www.topografix.com/GPX/1/1">\n{marks}</gpx>\n'
+
+
+def geojson(places):
+    return json.dumps({"type": "FeatureCollection", "features": [
+        {"type": "Feature", "geometry": {"type": "Point", "coordinates": [p["lon"], p["lat"]]}, "properties": record(p)} for p in places]}, ensure_ascii=False)
+
+
+FORMATS = {"csv": table, "xlsx": excel, "kml": kml, "gpx": gpx, "geojson": geojson}
+
+
+def made(places):
+    """The list in all these forms: {kind: bytes}."""
+    return {kind: c if isinstance(c := form(places), bytes) else c.encode() for kind, form in FORMATS.items()}
