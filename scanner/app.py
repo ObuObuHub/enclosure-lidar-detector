@@ -180,11 +180,20 @@ class App:
 
     def _run(self, id):
         """One scan at a time."""
-        for other in self.scans.values():
-            other.stop()
+        self.halt()
         self.pages.pop(id, None)
         self.scans[id].start()
         return {"id": id, **heading(self.scans[id])}
+
+    def halt(self):
+        for s in self.scans.values():
+            s.stop()
+
+    def _known(self, id):
+        """A scan of this run or made before."""
+        if not re.fullmatch(r"\w+", id) or not self.reopen(id):
+            raise ValueError(f"not a scan: {id}")
+        return self.scans[id]
 
     def _kept(self, id):
         """The folder of a scan."""
@@ -225,17 +234,16 @@ class App:
 
     def again(self, id):
         """Go on with a scan that was stopped, also one made before."""
-        if not re.fullmatch(r"\w+", id) or not self.reopen(id):
-            raise ValueError(f"not a scan: {id}")
+        self._known(id)
         return self._run(id)
 
     def stop(self, id):
-        self.scans[id].stop()
+        self._known(id).stop()
         return {}
 
     def look(self, id):
         """Progress, and how many places of each strength were found so far."""
-        s = self.scans[id]
+        s = self._known(id)
         return {"progress": s.progress(), "found": collections.Counter(p["level"] for p in s.places()), "ground": s.ground()}
 
     def map(self, id):
@@ -247,7 +255,7 @@ class App:
     def page(self, id, start=0):
         """The map of what was found, in parts; the first part makes it."""
         if not start or id not in self.pages:
-            self.pages[id] = map_page(self.scans[id]).encode()
+            self.pages[id] = map_page(self._known(id)).encode()
         content = self.pages[id]
         return {"data": base64.b64encode(content[start:start + PART]).decode(), "size": len(content), "next": start + PART}
 
@@ -298,12 +306,16 @@ def serve(app, port=8765, show=True):
 
 def colab(folder="/content"):
     """Show the first page under the notebook cell; the map opens in a tab of its own."""
+    import __main__
     from google.colab import output
     from IPython.display import HTML, JSON, clear_output, display
 
     from .detector import Detector
 
-    app = App(Detector(), os.path.join(folder, "tiles"), os.path.join(folder, "scans"))
+    earlier = getattr(__main__, "_scanner", None)
+    if earlier:         # the cell was run again: a scan that is still going would slow down the next one
+        earlier.halt()
+    app = __main__._scanner = App(Detector(), os.path.join(folder, "tiles"), os.path.join(folder, "scans"))
     output.register_callback("scanner", lambda name, args: JSON(json.loads(json.dumps(app.answer(name, args)))))
     clear_output(wait=True)         # what was written while it was starting
     display(HTML(start_page(app.setup("colab"))))
