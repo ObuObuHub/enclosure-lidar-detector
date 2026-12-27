@@ -100,7 +100,7 @@ if (!notebook) $('app').classList.add('window');
 // ── the map on which the ground is chosen ──
 const map = L.map('map', {zoomControl: false, maxZoom: 18, zoomSnap: .25, attributionControl: false}).fitBounds([[43.6, 20.2], [48.3, 29.8]]);
 L.control.attribution({prefix: false}).addTo(map); L.control.zoom({position: 'topright', zoomInTitle: '', zoomOutTitle: ''}).addTo(map);
-L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {attribution: '© OpenStreetMap contributors', maxZoom: 18}).addTo(map);
+L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {attribution: '© OpenStreetMap contributors', maxZoom: 18, referrerPolicy: 'strict-origin-when-cross-origin'}).addTo(map);
 new ResizeObserver(() => map.invalidateSize({animate: false})).observe($('map'));
 let frame = null;
 function draw(rings, closest = 13.5) {
@@ -149,7 +149,7 @@ $('find').addEventListener('submit', async e => {
   try {
     at = await coordinates(q);
     if (!at) {
-      const r = await (await fetch('https://nominatim.openstreetmap.org/search?format=json&limit=1&countrycodes=ro&q=' + encodeURIComponent(q))).json();
+      const r = await (await fetch('https://nominatim.openstreetmap.org/search?format=json&limit=1&countrycodes=ro&q=' + encodeURIComponent(q), {referrerPolicy: 'strict-origin-when-cross-origin'})).json();
       if (r.length) { at = [+r[0].lat, +r[0].lon]; label = r[0].display_name.split(',')[0]; }
     }
   } catch (e) { console.error(e); at = 'down'; }
