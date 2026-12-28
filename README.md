@@ -4,18 +4,19 @@ Finds earthwork enclosures in airborne LiDAR: ground closed by a rampart or a di
 promontory forts, strongholds or ring ditches. Each place it finds comes with a view in 3D, a profile of the ground, its size
 and coordinates, and the registered site it belongs to, if there is one. It learned from only 363 enclosures, none of them in Romania.
 
-**[Mound and enclosure scanner](https://obuobuhub.github.io/mound-enclosure-scanner/):** finds burial mounds and enclosures together, in your browser, on a computer, a tablet or a phone.
+## [Open the scanner](https://obuobuhub.github.io/mound-enclosure-scanner/)
 
-## [Open the scanner](https://obuobuhub.github.io/enclosure-lidar-detector/)
-
-It runs in your browser, on a computer or a tablet, with nothing to install: choose a place anywhere in Romania and scan a square or
-a whole commune. What was found is shown on the relief, beside a satellite picture or the military map of 1916–1959. *Download* gives
-an Excel table, points for Google Earth and GPS, GeoJSON for GIS, and the page itself, which opens anywhere.
+It runs in your browser, on a computer, a tablet or a phone, with nothing to install: choose a place anywhere in Romania and scan a
+square or a whole commune, for enclosures, for burial mounds or for both. Each place opens in four views side by side: relief,
+satellite, military map and 3D. *Download* gives an Excel table, points for Google Earth and GPS, GeoJSON for GIS, and the page
+itself, which opens anywhere.
 
 *Scan my own terrain model* takes a GeoTIFF or an ASCII grid from any country, in any coordinate system, with cells of 5 m or
 finer.
 
-![An enclosure opened in the scanner](assets/figs/scanner.jpg)
+<sub>Or, for enclosures only, [in Google Colab](https://colab.research.google.com/github/ObuObuHub/enclosure-lidar-detector/blob/main/demo.ipynb).</sub>
+
+[![An enclosure in a page saved from the scanner](assets/figs/scanner.jpg)](https://obuobuhub.github.io/mound-enclosure-scanner/)
 
 ## What it looks for
 
@@ -38,8 +39,7 @@ pip install -r requirements.txt
 python -m scanner
 ```
 
-opens the scanner in your browser. Scans are kept in `~/enclosure-scans`; terrain is downloaded as needed. It also runs
-[in Google Colab](https://colab.research.google.com/github/ObuObuHub/enclosure-lidar-detector/blob/main/demo.ipynb).
+opens the scanner in your browser. Scans are kept in `~/enclosure-scans`; terrain is downloaded as needed.
 
 ## Data and credits
 
