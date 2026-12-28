@@ -3,7 +3,7 @@ import argparse
 import os
 
 from .app import App, serve
-from .detector import Detector
+from .networks import detector
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser(prog="python -m scanner", description="Finds ring-shaped earthwork enclosures in LiDAR terrain. Opens the scanner in the browser.")
@@ -12,4 +12,4 @@ if __name__ == "__main__":
     p.add_argument("--no-browser", action="store_true", help="only print the address")
     a = p.parse_args()
     folder = os.path.expanduser(a.folder)
-    serve(App(Detector(), os.path.join(folder, "tiles"), folder), a.port, not a.no_browser)
+    serve(App(detector(), os.path.join(folder, "tiles"), folder), a.port, not a.no_browser)

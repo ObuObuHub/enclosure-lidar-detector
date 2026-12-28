@@ -16,6 +16,8 @@ from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 from PIL import Image
 
+from .steps import follow
+
 CELL = 2                    # m
 REACH = 400                 # m of picture read around a rectangle: what lies farther does not change it
 SMOOTH = 120                # m: shapes are taken from the picture up to about 2.5 times as wide, the rest from the elevation model
@@ -78,16 +80,19 @@ class Pictures:
     def __init__(self, cache):
         self.cache = cache
 
-    def relief(self, west, south, east, north, report=lambda share: None):
+    def relief(self, *box):
+        return follow(self.steps(*box), self.fetch)
+
+    def steps(self, west, south, east, north, report=lambda share: None):
         """Of a rectangle in Stereo 70 (even metres), in cells of 2 m from north to south: heights, slope towards the light, and
-        the number of the layer each cell comes from. Without a picture: NaN, NaN and -1."""
+        the number of the layer each cell comes from. Without a picture: NaN, NaN and -1. The pictures are asked for with `yield`."""
         box = west - REACH, south - REACH, east + REACH, north + REACH
-        lean, layer = self._lean(*box, report)
+        lean, layer = yield from self._lean(*box, report)
         r = REACH // CELL
         inner = slice(r, -r), slice(r, -r)
         if not np.isfinite(lean[inner]).any():
             return np.full_like(lean[inner], np.nan), lean[inner], layer[inner]
-        z = _shapes(np.nan_to_num(lean))[inner] + self._land(west, south, east, north)
+        z = _shapes(np.nan_to_num(lean))[inner] + (yield from self._land(west, south, east, north))
         return np.where(np.isfinite(lean[inner]), z, np.nan).astype(np.float32), lean[inner], layer[inner]
 
     # ── slope towards the light ──────────────────────────────────────────────────────────────────────────────────
@@ -103,11 +108,13 @@ class Pictures:
                 continue
             rows, cols = np.flatnonzero(left.any(1)), np.flatnonzero(left.any(0))
             r0, r1, c0, c1 = rows[0], rows[-1] + 1, cols[0], cols[-1] + 1
-            grey = self._sampled(PICTURES.format(y.owner, y.name, y.zoom, "{y}", "{x}"), y.name, y.zoom, _grey,
-                                 west + c0 * CELL, north - r1 * CELL, west + c1 * CELL, north - r0 * CELL, CELL)
-            new = np.clip((grey - y.flat) / y.gain, *STEEPEST)
-            use = left[r0:r1, c0:c1] & np.isfinite(new)
-            lean[r0:r1, c0:c1][use], layer[r0:r1, c0:c1][use] = new[use], i
+            grey = yield from self._sampled(PICTURES.format(y.owner, y.name, y.zoom, "{y}", "{x}"), y.name, y.zoom, _grey,
+                                            west + c0 * CELL, north - r1 * CELL, west + c1 * CELL, north - r0 * CELL, CELL)
+            grey -= y.flat
+            grey /= y.gain
+            np.clip(grey, *STEEPEST, out=grey)
+            use = left[r0:r1, c0:c1] & np.isfinite(grey)
+            lean[r0:r1, c0:c1][use], layer[r0:r1, c0:c1][use] = grey[use], i
             report(np.isfinite(lean).mean())
         return lean, layer
 
@@ -115,8 +122,9 @@ class Pictures:
     def _land(self, west, south, east, north, cell=20):
         """The elevation model without its small shapes, brought to cells of 2 m."""
         far = 3 * SMOOTH // cell * cell + cell
-        z = self._sampled(ELEVATION.format("{z}", "{x}", "{y}").replace("{z}", "13"), "elevation", 13, _elevation,
-                          west - far, south - far, east + far + cell, north + far + cell, cell).astype(np.float64)
+        z = yield from self._sampled(ELEVATION.format("{z}", "{x}", "{y}").replace("{z}", "13"), "elevation", 13, _elevation,
+                                     west - far, south - far, east + far + cell, north + far + cell, cell)
+        z = z.astype(np.float64)
         if np.isnan(z).any():
             z = np.where(np.isnan(z), np.nanmean(z), z)
         r = far // cell
@@ -141,23 +149,32 @@ class Pictures:
         col, row = (x + EDGE) / pixel, (EDGE - y) / pixel
         i0, i1, j0, j1 = (int(v) // 256 for v in (col.min() - 1, col.max() + 1, row.min() - 1, row.max() + 1))
         places = [(j, i) for j in range(j0, j1 + 1) for i in range(i0, i1 + 1)]
-        with ThreadPoolExecutor(AT_ONCE) as threads:
-            jobs = [threads.submit(self._tile, address, name, zoom, *p, read) for p in places]
-            try:
-                parts = [job.result() for job in jobs]
-            except Exception:
-                threads.shutdown(cancel_futures=True)        # one could not be fetched: the rest are not asked for in vain
-                raise
+        parts = yield "pictures", address, name, zoom, places, read
         whole = np.full((256 * (j1 - j0 + 1), 256 * (i1 - i0 + 1)), np.nan, np.float32)
-        for (j, i), part in zip(places, parts):
+        for j, i in reversed(places):
+            part = parts.pop()
             if part is not None:
                 whole[256 * (j - j0):256 * (j - j0 + 1), 256 * (i - i0):256 * (i - i0 + 1)] = part
         spread = lambda a: np.asarray(Image.fromarray(a.astype(np.float32)).transform(
             (w, h), Image.AFFINE, ((knots - 1) / w, 0, 0.5, 0, (knots - 1) / h, 0.5), Image.BILINEAR))
-        c, r = spread(col - 256 * i0) - 0.5, spread(row - 256 * j0) - 0.5
-        j, i = np.clip(np.floor(r).astype(np.int32), 0, len(whole) - 2), np.clip(np.floor(c).astype(np.int32), 0, whole.shape[1] - 2)
-        v, u = r - j, c - i
-        return (whole[j, i] * (1 - v) + whole[j + 1, i] * v) * (1 - u) + (whole[j, i + 1] * (1 - v) + whole[j + 1, i + 1] * v) * u
+        cs, rs, out = spread(col - 256 * i0), spread(row - 256 * j0), np.empty((h, w))
+        for top in range(0, h, 256):                         # strip by strip: a phone has little memory
+            strip = slice(top, top + 256)
+            c, r = cs[strip] - 0.5, rs[strip] - 0.5
+            j, i = np.clip(np.floor(r).astype(np.int32), 0, len(whole) - 2), np.clip(np.floor(c).astype(np.int32), 0, whole.shape[1] - 2)
+            v, u = r - j, c - i
+            out[strip] = (whole[j, i] * (1 - v) + whole[j + 1, i] * v) * (1 - u) + (whole[j, i + 1] * (1 - v) + whole[j + 1, i + 1] * v) * u
+        return out
+
+    def fetch(self, _, address, name, zoom, places, read):
+        """The pictures at these places of a web map; None where the map has nothing."""
+        with ThreadPoolExecutor(AT_ONCE) as threads:
+            jobs = [threads.submit(self._tile, address, name, zoom, *p, read) for p in places]
+            try:
+                return [job.result() for job in jobs]
+            except Exception:
+                threads.shutdown(cancel_futures=True)        # one could not be fetched: the rest are not asked for in vain
+                raise
 
     def _tile(self, address, name, zoom, row, col, read):
         from .tiles import fetch
@@ -197,9 +214,13 @@ def _shapes(lean, noise=1.5, pad=64):
     follow from the other directions, held back where the slope is only noise. (How much to hold back was set on 170 km2 of the
     Jijia Hills, where the relief is known.)"""
     d = np.pad(lean.astype(np.float64), pad, mode="reflect")
-    ky, kx = -np.fft.fftfreq(d.shape[0], CELL)[:, None], np.fft.rfftfreq(d.shape[1], CELL)[None]
-    k = np.hypot(kx, ky)
-    along = -math.sqrt(0.5) * kx + math.sqrt(0.5) * ky          # the light comes from the north-west
-    small = 1 - np.exp(-2 * (math.pi * SMOOTH * k) ** 2)        # the wider shapes are left to the elevation model
-    z = np.fft.irfft2(1j * along * small / (2 * np.pi * (along ** 2 + noise * k ** 3 + 1e-11)) * np.fft.rfft2(d), s=d.shape)
-    return z[pad:-pad, pad:-pad].astype(np.float32)
+    shape = d.shape
+    d = np.fft.rfft2(d)
+    kx = np.fft.rfftfreq(shape[1], CELL)[None]
+    for top in range(0, shape[0], 128):                         # strip by strip: a phone has little memory
+        ky = -np.fft.fftfreq(shape[0], CELL)[top:top + 128, None]
+        k = np.hypot(kx, ky)
+        along = -math.sqrt(0.5) * kx + math.sqrt(0.5) * ky      # the light comes from the north-west
+        small = 1 - np.exp(-2 * (math.pi * SMOOTH * k) ** 2)    # the wider shapes are left to the elevation model
+        d[top:top + 128] = 1j * along * small / (2 * np.pi * (along ** 2 + noise * k ** 3 + 1e-11)) * d[top:top + 128]
+    return np.fft.irfft2(d, s=shape)[pad:-pad, pad:-pad].astype(np.float32)

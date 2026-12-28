@@ -11,6 +11,7 @@ import numpy as np
 from . import own, pictures, record, shaded
 from .detector import DITCH, SHAPES
 from .relief import MARGIN, Area
+from .steps import follow
 from .tiles import DownloadError
 
 PIECE = 5000        # m: larger areas are scanned in parts of at most this size
@@ -28,6 +29,17 @@ def box_around(lat, lon, km):
     half = round(km * 250) * 2
     e, n = 2 * round(e / 2), 2 * round(n / 2)
     return e - half, n - half, e + half, n + half
+
+
+def beside(box, others):
+    """The square moved by at most a quarter of its side, so that it meets the edges of those that were scanned before."""
+    box, most = list(box), (box[2] - box[0]) / 4
+    for low in (0, 1):                              # west and east, then south and north
+        high, across = low + 2, 1 - low
+        near = [o for o in others if o[across] - most <= box[across + 2] and o[across + 2] + most >= box[across]]
+        move = min((a - b for o in near for a in (o[low], o[high]) for b in (box[low], box[high]) if abs(a - b) <= most), key=abs, default=0)
+        box[low], box[high] = box[low] + move, box[high] + move
+    return tuple(box)
 
 
 def box_of(commune):
@@ -55,20 +67,24 @@ def km2(parts):
 
 
 def read(piece, tiles, report=lambda share: None):
+    return follow(reading(piece, tiles, report), tiles.answer)
+
+
+def reading(piece, tiles, report=lambda share: None):
     """Terrain of one piece and the state of its square kilometres: heights where they are published, elsewhere the relief worked back
-    from pictures.
+    from pictures. Both are asked for with `yield`.
 
     A square is [north km, east km, state, measured share, km2 inside the piece, resolution of the terrain model in m], where state is
     "scanned", "outside" (there is no terrain there) or "failed" (there is, but it could not be fetched).
     """
     west, south, east, north = piece
-    loaded, failed = tiles.load(Area.tiles_needed(*piece), report)
+    loaded, failed = yield "tiles", Area.tiles_needed(*piece), report
     area, squares, lost = Area(loaded, *piece), [], False
     if tiles.pictures:
         beyond = area.beyond(lambda n, e: tiles.exists(n, e) and not shaded.bare(n, e))
         if beyond.any():
             try:
-                z, _, layer = tiles.pictures.relief(*area.extent, report)
+                z, _, layer = yield from tiles.pictures.steps(*area.extent, report)
                 area.complete(z, layer, beyond)
             except DownloadError as e:
                 print(e, flush=True)
@@ -87,6 +103,10 @@ def _lidar(area, west, south, east, north):
     """Resolution of the terrain model that a rectangle was read from."""
     source = area.source(west, south, east, north)
     return shaded.HEIGHTS if source < 0 else shaded.LAYERS[source].lidar
+
+
+class Stopped(Exception):
+    """The scan was asked to stop."""
 
 
 class Scan:
@@ -114,6 +134,7 @@ class Scan:
             result = kept(folder, self._name(piece) + ".json")
             if result and result["content"] == CONTENT:
                 self.results[piece] = result
+        self.pace = None                                              # seconds a km2 takes, once a piece was scanned in this run
         self.name, self.sites = kept(folder, "name.json") or "", kept(folder, "register.json")      # registered sites, once asked
         if name and name != self.name:
             self.name = name
@@ -124,15 +145,20 @@ class Scan:
         return "_".join(map(str, piece))
 
     def _keep(self, name, content):
-        """Write a whole file or nothing."""
-        path = os.path.join(self.folder, name)
-        with open(path + ".part", "wb") as f:
-            f.write(content if isinstance(content, bytes) else json.dumps(content, ensure_ascii=False).encode())
-        os.replace(path + ".part", path)
+        keep(self.folder, name, content)
 
     # ── the work ─────────────────────────────────────────────────────────────────────────────────────────────────
     def run(self):
-        """Scan what is not finished yet. Returns True when everything is done, False when stopped."""
+        return follow(self.work(), self._answer)
+
+    def _answer(self, name, *about):
+        """What the work asks for: terrain, registered sites, or what a network says."""
+        if name in ("tiles", "pictures"):
+            return self.tiles.answer(name, *about)
+        return record.fetch(name, *about) if name == "register" else self.detector.answer(name, *about)
+
+    def work(self):
+        """Scan what is not finished yet, in steps. Returns True when everything is done, False when stopped."""
         self.state, self.error = "running", None
         self._piece, self._fresh = None, set()
         try:
@@ -144,15 +170,20 @@ class Scan:
                     return False
                 with self._lock:
                     self._piece, self.step, self.share, self._clock = piece, "terrain", 0.0, time.time()
-                result = self._scan(piece)
-                self._report("search", 1)
+                result = yield from self._scan(piece)
+                self._note("search", 1)
                 with self._lock:
                     self.results[piece], self._piece = result, None
                     self._fresh.add(piece)
+                    if result["relief"]:
+                        self.pace = round(sum(seconds / km2 for seconds, km2 in self._pace.values()), 3)
             if self.sites is None:
-                self.ask_register()
+                yield from self._ask_register()
             self.state = "done"
             return True
+        except Stopped:
+            self.state, self._piece = "stopped", None
+            return False
         except Exception as e:
             self.state, self.error = "error", f"{type(e).__name__}: {e}"
             raise
@@ -186,7 +217,13 @@ class Scan:
         return piece in self._fresh or old is not None and not any(s[2] == "failed" for s in old["squares"])
 
     def _report(self, step, share):
-        """Called along the way: `share` of this step is done. The time since the last call went into the step before."""
+        """Called along the way: `share` of this step is done."""
+        if self._stop.is_set():
+            raise Stopped
+        self._note(step, share)
+
+    def _note(self, step, share):
+        """The time since the last call went into the step before."""
         now = time.time()
         with self._lock:
             pace = self._pace[self.step]
@@ -195,13 +232,14 @@ class Scan:
             self.step, self.share, self._clock = step, share, now
 
     def _scan(self, piece):
-        area, squares = read(piece, self.tiles, lambda share: self._report("terrain", share))
+        area, squares = yield from reading(piece, self.tiles, lambda share: self._report("terrain", share))
         self._report("search", 0)
-        result = {"content": CONTENT, "signals": [], "squares": squares, "relief": None, "heights": None}
+        result = {"content": CONTENT, "when": round(time.time()), "signals": [], "squares": squares, "relief": None, "heights": None}
         measured = np.isfinite(area.z)
         if any(s[3] for s in squares):
             z, (west, south, east, north) = np.where(measured, area.z, np.nanmedian(area.z)), piece
-            for x, y, radius, shape, score in self.detector.scan(z, measured, (area.x0, area.y1), lambda share: self._report("search", 0.97 * share)):
+            found = yield from self.detector.steps(z, measured, (area.x0, area.y1), lambda share: self._report("search", 0.97 * share))
+            for x, y, radius, shape, score in found:
                 e, n, rate = area.x0 + x, area.y1 - y, self.detector.rate(shape, score, self.control)
                 if rate <= LEVELS[-1][1] and west <= e < east and south <= n < north:
                     height = area.z[area.part(2 * int(e // 2), 2 * int(n // 2), 2 * int(e // 2) + 2, 2 * int(n // 2) + 2)][0, 0]
@@ -215,11 +253,11 @@ class Scan:
         self._keep(self._name(piece) + ".json", result)
         return result
 
-    def ask_register(self):
+    def _ask_register(self):
         """The registered sites of the scanned ground and a little around it; kept only when the register answered."""
         w, s, e, n = self.box
         try:
-            self.sites = record.register(w - record.NEAR, s - record.NEAR, e + record.NEAR, n + record.NEAR) if self.romania else []
+            self.sites = (yield from record.asking(w - record.NEAR, s - record.NEAR, e + record.NEAR, n + record.NEAR)) if self.romania else []
             self._keep("register.json", self.sites)
         except record.RegisterError as error:
             print(f"the register of archaeological sites did not answer: {error}", flush=True)
@@ -289,13 +327,19 @@ class Scan:
                 left = round(sum(seconds / km2 * (rest - done[step]) for step, (seconds, km2) in self._pace.items() if km2))
             return {"state": self.state, "step": self.step, "share": round(share, 3), "left": left, "error": self.error}
 
-    def parts(self):
-        """The finished pieces that have terrain: (bounds of the relief picture, the picture, how to read the heights, the heights)."""
+    def parts(self, but=()):
+        """The finished pieces that have terrain, but for those named: (name, bounds of the relief picture, the picture, how to read the
+        heights, the heights)."""
         with self._lock:
-            ready = [(self._name(p), r) for p, r in self.results.items() if r["relief"]]
+            ready = [(self._name(p), r) for p, r in self.results.items() if r["relief"] and self._name(p) not in but]
         for name, r in ready:
             with open(os.path.join(self.folder, name + ".webp"), "rb") as image, open(os.path.join(self.folder, name + ".z"), "rb") as packed:
-                yield r["relief"], image.read(), r["heights"], packed.read()
+                yield name, r["relief"], image.read(), r["heights"], packed.read()
+
+    @property
+    def when(self):
+        """The time the last piece was scanned."""
+        return max((r.get("when", 0) for r in self.results.values()), default=0) or os.path.getmtime(os.path.join(self.folder, "scan.json"))
 
     def outline(self):
         return self.mine["outline"] if self.mine else outline(self.box, self.commune)
@@ -321,8 +365,16 @@ def in_romania(box):
     return any(record.commune_at(x, y) for x in np.linspace(w, e, 5) for y in np.linspace(s, n, 5))
 
 
+def keep(folder, name, content):
+    """Write a whole file or nothing."""
+    path = os.path.join(folder, name)
+    with open(path + ".part", "wb") as f:
+        f.write(content if isinstance(content, bytes) else json.dumps(content, ensure_ascii=False).encode())
+    os.replace(path + ".part", path)
+
+
 def kept(folder, name):
-    """What a scan noted in its folder; None if nothing."""
+    """What was noted in a folder; None if nothing."""
     path = os.path.join(folder, name)
     if os.path.exists(path):
         with open(path, encoding="utf-8") as f:

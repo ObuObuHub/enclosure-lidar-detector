@@ -1,5 +1,4 @@
-"""The two pages of the scanner, choosing the ground and the map of what was found, and what answers them: a small server on this
-computer, or a Colab notebook."""
+"""The page of the scanner and what answers it: a small server on this computer, a Colab notebook, or the browser itself (see browser/)."""
 import base64
 import collections
 import glob
@@ -10,7 +9,6 @@ import os
 import re
 import shutil
 import threading
-import time
 
 import numpy as np
 
@@ -18,40 +16,45 @@ from . import export, own, pictures, record, scan, shaded
 from .tiles import Tiles
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-SIZES = [1, 2, 3, 5, 10]
+LARGEST = 10                # km: the side of the largest square
 PART = 3 << 20              # bytes of a page handed over at a time: a notebook passes little more in one answer
-PACE = {"cuda": 0.25, "mps": 0.6, "cpu": 10.0}     # seconds a km2 of terrain takes, its margin included; "cpu" on the two cores of a free notebook
-CALLS = "area locate bring cut earlier start again look stop page".split()
+PACE = {"cuda": 0.25, "mps": 0.6, "cpu": 10.0}      # seconds a km2 of terrain takes, its margin included, before a scan has told; "cpu" on the two cores of a free notebook
+CALLS = "area where locate bring cut earlier start again look stop result page forget".split()
 
 
-def _html(name, **parts):
-    """A page with its scripts and data put in place of the marks /*NAME*/."""
-    with open(os.path.join(HERE, name), encoding="utf-8") as f:
-        html = f.read()
-    for mark, part in parts.items():
-        if part.endswith((".js", ".css")):
-            with open(os.path.join(HERE, part), encoding="utf-8") as f:
-                part = f.read()
-        html = html.replace(f"/*{mark.upper()}*/", part)
-    return html
-
-
-def _json(data):
-    return json.dumps(data, ensure_ascii=False).replace("</", "<\\/")
-
-
-def start_page(setup):
-    return _html("start.html", leaflet="leaflet.js", style="leaflet.css", setup=_json(setup))
+def page(given):
+    """The page as one HTML file, its scripts and styles inside, with what it is given: {mode, slow, scan}."""
+    def inside(name):
+        with open(os.path.join(HERE, name), encoding="utf-8") as f:
+            return f.read()
+    html = re.sub(r'<link rel="stylesheet" href="([\w.]+)">', lambda m: f"<style>{inside(m[1])}</style>", inside("index.html"))
+    html = re.sub(r'<script src="([\w.]+)"></script>', lambda m: f"<script>{inside(m[1])}</script>", html)
+    before, mark, after = html.partition("/*GIVEN*/null")
+    if not mark:
+        raise ValueError("index.html has no place for what it is given")
+    return before + json.dumps(given, ensure_ascii=False).replace("</", "<\\/") + after
 
 
 def map_page(done):
-    """What was found, as one HTML file that opens anywhere without the scanner: the relief, the heights, the places and the tables."""
-    places, parts = done.places(), []
-    for bounds, image, reading, packed in done.parts():
-        parts.append({"bounds": bounds, "relief": pictures.text(image), "heights": {**reading, "data": pictures.text(packed)}})
-    data = {**heading(done), "when": time.time(), "places": places, "ground": done.ground(), "parts": parts, "projection": pictures.projection(done.box),
-            "whole": done.state == "done", "register": done.sites is not None, "control": done.detector.ground[done.control], "files": {kind: pictures.text(content) for kind, content in export.made(places).items()}}
-    return _html("map.html", leaflet="leaflet.js", style="leaflet.css", ground="ground.js", data=_json(data))
+    """What was found, as a page that opens anywhere without the scanner."""
+    return page({"mode": "file", "scan": shown(done)})
+
+
+def shown(s, have=()):
+    """A scan as the page shows it: the places, the registered sites, the tables, the relief and the heights; the parts of the ground that
+    the page has already are left out."""
+    places = s.places()
+    parts = [{"name": name, "bounds": bounds, "relief": pictures.text(image), "heights": {**reading, "data": pictures.text(packed)}}
+             for name, bounds, image, reading, packed in s.parts(have)]
+    return {**heading(s), "when": s.when, "places": places, "sites": _on_the_map(s.sites or []), "ground": s.ground(), "parts": parts, "projection": pictures.projection(s.box),
+            "whole": s.state == "done", "register": s.sites is not None, "control": s.detector.ground[s.control],
+            "files": {kind: pictures.text(content) for kind, content in export.made(places).items()}}
+
+
+def _on_the_map(sites):
+    """The registered sites with latitude and longitude instead of Stereo 70."""
+    lon, lat = pictures.to_wgs.transform([s["e"] for s in sites], [s["n"] for s in sites]) if sites else ((), ())
+    return [{"code": s["code"], "name": s["name"], "known": s["known"], "lat": round(a, 6), "lon": round(b, 6), "rings": pictures.rings(s["rings"])} for s, a, b in zip(sites, lat, lon)]
 
 
 def heading(s):
@@ -67,12 +70,13 @@ class App:
     def __init__(self, detector, cache, folder):
         self.detector, self.tiles, self.folder = detector, Tiles(cache), os.path.expanduser(folder)
         self.scans, self.cutting, self.pages = {}, {}, {}
+        self.pace = scan.kept(self.folder, "pace.json") or PACE.get(detector.answer.device)
         self._lock = threading.Lock()
         for f in glob.glob(os.path.join(self.folder, "terrain", "new_*")):       # handed over in part, then left
             shutil.rmtree(f, ignore_errors=True)
 
     def setup(self, mode):
-        return {"mode": mode, "sizes": SIZES, "slow": self.detector.device == "cpu"}
+        return {"mode": mode, "slow": self.detector.answer.device == "cpu"}
 
     def answer(self, name, args):
         try:
@@ -86,8 +90,9 @@ class App:
             return {"error": f"{type(e).__name__}: {e}"}
 
     # ── choosing ─────────────────────────────────────────────────────────────────────────────────────────────────
-    def _asked(self, lat, lon, km):
-        """The ground asked for: (id, rectangle, commune, name of the place); None where there is no terrain."""
+    def _asked(self, lat, lon, km, beside=False):
+        """The ground asked for: (id, rectangle, commune, name of the place); None where there is no terrain. `beside`: a square that nearly
+        meets one scanned before is moved to meet it."""
         lat, lon = float(lat), float(lon)
         here = record.commune_at(*pictures.from_wgs.transform(lon, lat))
         if km == "commune":
@@ -95,7 +100,9 @@ class App:
                 return None
             id, box = f"c{here.siruta}", scan.box_of(here)
         else:
-            box = scan.box_around(lat, lon, min(float(km), max(SIZES)))
+            box = scan.box_around(lat, lon, min(float(km), LARGEST))
+            if beside:
+                box = scan.beside(box, [asked["box"] for _, _, asked in self._made() if not asked["commune"] and not asked["own"]])
             id = "_".join(map(str, box))
         return (id, box, here if km == "commune" else None, here.title if here else "") if scan.in_romania(box) else None
 
@@ -111,16 +118,22 @@ class App:
         return [cell for cell, _ in seen.most_common() if cell]
 
     def _minutes(self, parts):
-        return sum(map(scan._terrain, parts)) * PACE[self.detector.device] / 60
+        """How long they would take at the pace of the last scan; None while nothing is known about this computer."""
+        return self.pace and sum(map(scan._terrain, parts)) * self.pace / 60
 
-    def area(self, lat, lon, km):
-        """What a scan here would cover, and how long it would take."""
-        asked = self._asked(lat, lon, km)
+    def area(self, lat, lon, km, beside=False):
+        """What a scan here would cover, and in how many minutes."""
+        asked = self._asked(lat, lon, km, beside)
         if not asked:
             return {"error": "outside"}
         _, box, commune, name = asked
         parts = scan.pieces(box, commune)
         return {"name": name, "km2": scan.km2(parts), "minutes": self._minutes(parts), "outline": scan.outline(box, commune), "lidar": self._lidar(box, commune)}
+
+    def where(self, points):
+        """The commune or town each point (latitude, longitude) belongs to; None outside Romania."""
+        here = [record.commune_at(*pictures.from_wgs.transform(lon, lat)) for lat, lon in points]
+        return [c and {"siruta": c.siruta, "name": c.name, "county": c.county} for c in here]
 
     def locate(self, east, north):
         """Stereo 70 -> latitude, longitude. Surveyors write the north first, so when only one order falls in Romania it is taken."""
@@ -208,28 +221,38 @@ class App:
             self.scans[id].settle()
         return id in self.scans
 
-    def start(self, lat=0, lon=0, km=0, name="", own=None):
+    def start(self, lat=0, lon=0, km=0, beside=False, name="", own=None):
         """Scan a square, a commune or a terrain of the user's own."""
         if own:
             mine = {"id": own, **scan.kept(self._terrain(own), "own.json")}
             self._open(own, mine["box"], None, mine["name"], mine)
             return self._run(own)
-        asked = self._asked(lat, lon, km)
+        asked = self._asked(lat, lon, km, beside)
         if not asked:
             return {"error": "outside"}
         id, box, commune, here = asked
         self._open(id, box, commune, here if commune else name or here)
         return self._run(id)
 
-    def earlier(self):
-        """Scans made before with this model, the latest first."""
-        ending, out = f"_model{self.detector.version}", []
+    def _made(self):
+        """Scans made with this model: (id, folder, what was asked for)."""
+        ending = f"_model{self.detector.version}"
         for f in os.scandir(self.folder) if os.path.isdir(self.folder) else ():
             asked = f.name.endswith(ending) and scan.kept(f.path, "scan.json")
-            if asked and not (asked["own"] and not scan.kept(self._terrain(asked["own"]), "own.json")):
-                west, _, east, _ = asked["box"]
-                out.append({"id": f.name.removesuffix(ending), "name": scan.kept(f.path, "name.json") or "", "km": None if asked["commune"] or asked["own"] else (east - west) / 1000,
-                            "own": bool(asked["own"]), "when": os.path.getmtime(os.path.join(f.path, "scan.json"))})
+            if asked:
+                yield f.name.removesuffix(ending), f.path, asked
+
+    def earlier(self):
+        """Scans made before with this model, the latest first."""
+        out = []
+        for id, folder, asked in self._made():
+            mine = asked["own"] and scan.kept(self._terrain(asked["own"]), "own.json")
+            if asked["own"] and not mine:
+                continue
+            west, _, east, _ = asked["box"]
+            out.append({"id": id, "name": scan.kept(folder, "name.json") or "", "km": None if asked["commune"] or mine else (east - west) / 1000, "own": bool(mine),
+                        "outline": mine["outline"] if mine else scan.outline(asked["box"], asked["commune"] and record.commune(asked["commune"])),
+                        "when": os.path.getmtime(os.path.join(folder, "scan.json"))})
         return sorted(out, key=lambda s: -s["when"])[:20]
 
     def again(self, id):
@@ -244,16 +267,26 @@ class App:
     def look(self, id):
         """Progress, and how many places of each strength were found so far."""
         s = self._known(id)
+        if s.pace and s.pace != self.pace:
+            self.pace = s.pace
+            scan.keep(self.folder, "pace.json", self.pace)
         return {"progress": s.progress(), "found": collections.Counter(p["level"] for p in s.places()), "ground": s.ground()}
 
-    def map(self, id):
-        """The map of a scan; None where there is no such scan."""
-        with self._lock:
-            known = self.reopen(id)
-        return map_page(self.scans[id]) if known else None
+    def result(self, id, have=()):
+        """What was found, without the parts of the ground that the page has already."""
+        return {"id": id, **shown(self._known(id), have)}
+
+    def forget(self, id):
+        """Deletes a scan."""
+        s = self._known(id)
+        s.stop()
+        shutil.rmtree(s.folder, ignore_errors=True)
+        del self.scans[id]
+        self.pages.pop(id, None)
+        return {}
 
     def page(self, id, start=0):
-        """The map of what was found, in parts; the first part makes it."""
+        """What was found as one file, in parts; the first part makes it."""
         if not start or id not in self.pages:
             self.pages[id] = map_page(self._known(id)).encode()
         content = self.pages[id]
@@ -261,7 +294,7 @@ class App:
 
 
 def serve(app, port=8765, show=True):
-    """Run the pages on this computer only."""
+    """Run the page on this computer only."""
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
     class Handler(BaseHTTPRequestHandler):
@@ -274,13 +307,8 @@ def serve(app, port=8765, show=True):
             self.wfile.write(body)
 
         def do_GET(self):
-            path = self.path.split("?")[0]
-            if path == "/":
-                return self.send(200, "text/html; charset=utf-8", start_page(app.setup("server")).encode())
-            asked = re.fullmatch(r"/map/(\w+)", path)
-            page = asked and app.map(asked[1])
-            if page:
-                return self.send(200, "text/html; charset=utf-8", page.encode())
+            if self.path.split("?")[0] == "/":
+                return self.send(200, "text/html; charset=utf-8", page(app.setup("server")).encode())
             self.send(404, "text/plain", b"not found")
 
         def do_POST(self):
@@ -305,17 +333,17 @@ def serve(app, port=8765, show=True):
 
 
 def colab(folder="/content"):
-    """Show the first page under the notebook cell; the map opens in a tab of its own."""
+    """Show the page under the notebook cell; what was found opens in a tab of its own."""
     import __main__
     from google.colab import output
     from IPython.display import HTML, JSON, clear_output, display
 
-    from .detector import Detector
+    from .networks import detector
 
     earlier = getattr(__main__, "_scanner", None)
     if earlier:         # the cell was run again: a scan that is still going would slow down the next one
         earlier.halt()
-    app = __main__._scanner = App(Detector(), os.path.join(folder, "tiles"), os.path.join(folder, "scans"))
+    app = __main__._scanner = App(detector(), os.path.join(folder, "tiles"), os.path.join(folder, "scans"))
     output.register_callback("scanner", lambda name, args: JSON(json.loads(json.dumps(app.answer(name, args)))))
     clear_output(wait=True)         # what was written while it was starting
-    display(HTML(start_page(app.setup("colab"))))
+    display(HTML(page(app.setup("colab"))))

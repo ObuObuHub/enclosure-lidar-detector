@@ -135,6 +135,10 @@ class Tiles:
             raise DownloadError(f"{name}: not in the public copy")
         return packed
 
+    def answer(self, name, *about):
+        """What reading the terrain asks for (see steps.py)."""
+        return self.load(*about) if name == "tiles" else self.pictures.fetch(name, *about)
+
     def load(self, keys, progress=lambda share: None):
         """{(n, e): heights} of the tiles that exist, and the list of those that could not be fetched or read."""
         out, failed, paths = {}, [], {}

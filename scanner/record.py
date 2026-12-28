@@ -9,6 +9,8 @@ import urllib.request
 
 import numpy as np
 
+from .steps import follow
+
 COMMUNES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "communes.npz")
 REGISTER = "https://eism.geo-spatial.ro/eismgeo/rest/services/Patrimoniu/PatrimoniuWM/MapServer"
 NEAR = 250      # m: a registered site this close to a place is named with it
@@ -89,19 +91,23 @@ class RegisterError(RuntimeError):
     """The register did not answer."""
 
 
-def register(west, south, east, north):
+def register(*box):
+    return follow(asking(*box), fetch)
+
+
+def asking(west, south, east, north):
     """Sites of the National Archaeological Record of Romania (RAN) in a rectangle of Stereo 70, asked from the map of the
-    National Institute of Heritage: [{code, name, e, n, known, rings}].
+    National Institute of Heritage: [{code, name, e, n, known, rings}]. The answers of its server are asked for with `yield`.
 
     known   False where the record has no position of its own and the map shows the middle of the village instead
     rings   borders of the site, where they were drawn
     """
     box = f"{west},{south},{east},{north}"
     sites = {}
-    for f in _ask(0, box, "CODSIT,NUMESIT,COORD"):
+    for f in (yield from _ask(0, box, "CODSIT,NUMESIT,COORD")):
         a, at = f["attributes"], f["geometry"]
         sites[_clean(a["CODSIT"]) or len(sites)] = dict(code=_clean(a["CODSIT"]), name=_clean(a["NUMESIT"]), e=round(at["x"]), n=round(at["y"]), known=a["COORD"] == "DA", rings=[])
-    for f in _ask(6, box, "CodRAN,Nume,Toponim"):
+    for f in (yield from _ask(6, box, "CodRAN,Nume,Toponim")):
         a, rings = f["attributes"], [[[round(x), round(y)] for x, y in r] for r in f["geometry"]["rings"]]
         code, (e, n) = _clean(a["CodRAN"]), np.mean(max(rings, key=len), 0)
         site = sites.setdefault(code or len(sites), dict(code=code, name=_clean(a["Toponim"]), rings=[]))
@@ -114,16 +120,20 @@ def _clean(text):
     return " ".join((text or "").replace("ş", "ș").replace("ţ", "ț").replace("Ş", "Ș").replace("Ţ", "Ț").split())
 
 
+def fetch(_, address):
+    try:
+        with urllib.request.urlopen(urllib.request.Request(address, headers={"User-Agent": "enclosure-scanner"}), timeout=20) as r:
+            return json.load(r)
+    except (OSError, ValueError) as e:
+        raise RegisterError(f"{type(e).__name__}: {e}") from e
+
+
 def _ask(layer, box, fields):
     out, key = [], "OBJECTID"
     while True:
         query = urllib.parse.urlencode({"where": "1=1", "geometry": box, "geometryType": "esriGeometryEnvelope", "inSR": 3844, "outSR": 3844,
                                         "outFields": f"{key},{fields}".strip(","), "orderByFields": key, "resultOffset": len(out), "f": "json"})
-        try:
-            with urllib.request.urlopen(urllib.request.Request(f"{REGISTER}/{layer}/query?{query}", headers={"User-Agent": "enclosure-scanner"}), timeout=20) as r:
-                answer = json.load(r)
-        except (OSError, ValueError) as e:
-            raise RegisterError(f"{type(e).__name__}: {e}") from e
+        answer = yield "register", f"{REGISTER}/{layer}/query?{query}"
         if "features" not in answer:
             raise RegisterError(str(answer.get("error", answer))[:200])
         out += answer["features"]

@@ -4,11 +4,9 @@ import io
 import zlib
 
 import numpy as np
-import torch
 from PIL import Image
 from pyproj import Transformer
 
-from .detector import _mean
 from .relief import CELL, fill
 
 STEREO70, WGS84, MERCATOR = 3844, 4326, 3857
@@ -24,15 +22,21 @@ BESIDE = 260    # m of heights kept around the scanned ground, for views of plac
 def coloured(z):
     """Heights in cells of 2 m -> the relief as the second network sees it: what rises above the ground around is orange, what lies below
     it blue, and the light comes from the north-west."""
-    t = torch.from_numpy(np.ascontiguousarray(z - np.median(z), np.float32))[None, None]
-    flat = lambda a, k: _mean(torch.nn.functional.pad(a, (k // 2,) * 4, mode="replicate"), k)
-    t = flat(t, 3)
-    above, wide = t - flat(t, 31), torch.nn.functional.pad(t, (1, 1, 1, 1), mode="replicate")
-    east, south = (wide[:, :, 1:-1, 2:] - wide[:, :, 1:-1, :-2]) / 2, (wide[:, :, 2:, 1:-1] - wide[:, :, :-2, 1:-1]) / 2
-    c = (above / ((flat(above * above, 63) + 0.03 ** 2).sqrt() * 2.2)).clamp(-1, 1)
-    light = (0.62 + (east + south) * 0.504 / ((flat(east * east + south * south, 63) + 0.03 ** 2).sqrt() * 2.2)).clamp(0.15, 1)
-    up, down = c.clamp(0, 1), (-c).clamp(0, 1)
-    return torch.cat([((200 * (1 - up - down) + a * up + b * down) * light * 1.25).clamp(0, 255) for a, b in ((235, 80), (110, 120), (70, 215))], 1)[0].permute(1, 2, 0).numpy()
+    t = _flat(z - np.median(z), 3)
+    above, wide = t - _flat(t, 31), np.pad(t, 1, mode="edge")
+    east, south = (wide[1:-1, 2:] - wide[1:-1, :-2]) / 2, (wide[2:, 1:-1] - wide[:-2, 1:-1]) / 2
+    c = np.clip(above / (np.sqrt(_flat(above * above, 63) + 0.03 ** 2) * 2.2), -1, 1)
+    light = np.clip(0.62 + (east + south) * 0.504 / (np.sqrt(_flat(east * east + south * south, 63) + 0.03 ** 2) * 2.2), 0.15, 1)
+    up, down = np.clip(c, 0, 1), np.clip(-c, 0, 1)
+    return np.stack([np.clip((200 * (1 - up - down) + a * up + b * down) * light * 1.25, 0, 255) for a, b in ((235, 80), (110, 120), (70, 215))], 2)
+
+
+def _flat(a, k):
+    """Mean over k x k cells; the border goes on outwards."""
+    for _ in range(2):
+        s = np.pad(np.pad(a, ((k // 2, k // 2), (0, 0)), mode="edge").cumsum(0, dtype=np.float64), ((1, 0), (0, 0)))
+        a = ((s[k:] - s[:-k]) / k).astype(np.float32).T
+    return a
 
 
 def overlay(area):

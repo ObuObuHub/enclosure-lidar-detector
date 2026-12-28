@@ -3,6 +3,7 @@ import json
 import math
 import os
 import zipfile
+import zlib
 
 import numpy as np
 from pyproj import CRS, Transformer
@@ -34,6 +35,11 @@ class TerrainError(ValueError):
         self.problem, self.about = problem, about
 
 
+def opened(path):
+    import rasterio
+    return rasterio.open(path)
+
+
 class Grid:
     """One file: its heights and the way from Stereo 70 to its cells."""
 
@@ -41,7 +47,7 @@ class Grid:
         import rasterio
         self.name = name
         try:
-            self.file = rasterio.open(path)
+            self.file = opened(path)
             crs = self.file.crs and CRS.from_wkt(self.file.crs.to_wkt())
         except (rasterio.errors.RasterioError, ValueError) as e:
             raise TerrainError("unreadable", file=name) from e
@@ -86,6 +92,7 @@ class Grid:
 
     def square(self, kn, ke, cells=CELLS):
         """Heights of one square kilometre in cells of 2 m, between the four nearest of the file; None if it has none here."""
+        import rasterio
         from rasterio.windows import Window
         f, k = self.file, max(1, round(1000 / cells / self.cell))
         e, n = np.meshgrid(ke * 1000 + KNOTS, kn * 1000 + 1000 - KNOTS)
@@ -94,7 +101,11 @@ class Grid:
         c1, r1 = (min(most, int(math.ceil(v.max())) + 2 * k) for v, most in ((col, f.width), (row, f.height)))
         if c1 - c0 < k or r1 - r0 < k:
             return None
-        z = f.read(1, window=Window(c0, r0, c1 - c0, r1 - r0), masked=True).astype(np.float32).filled(np.nan) * f.scales[0] + f.offsets[0]
+        try:
+            z = f.read(1, window=Window(c0, r0, c1 - c0, r1 - r0), masked=True)
+        except (rasterio.errors.RasterioError, zlib.error) as e:
+            raise TerrainError("unreadable", file=self.name) from e
+        z = z.astype(np.float32).filled(np.nan) * f.scales[0] + f.offsets[0]
         z[(z < -500) | (z > 9000)] = np.nan          # a mark for "nothing here" that the file does not name
         if not np.isfinite(z).any():
             return None
