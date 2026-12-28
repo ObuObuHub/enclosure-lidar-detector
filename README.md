@@ -4,6 +4,8 @@ Finds earthwork enclosures in airborne LiDAR: ground closed by a rampart or a di
 promontory forts, strongholds or ring ditches. Each place it finds comes with a view in 3D, a profile of the ground, its size
 and coordinates, and the registered site it belongs to, if there is one. It learned from only 363 enclosures, none of them in Romania.
 
+**[Mound and enclosure scanner](https://obuobuhub.github.io/mound-enclosure-scanner/):** finds burial mounds and enclosures together, in your browser, on a computer, a tablet or a phone.
+
 ## [Open the scanner](https://obuobuhub.github.io/enclosure-lidar-detector/)
 
 It runs in your browser, on a computer or a tablet, with nothing to install: choose a place anywhere in Romania and scan a square or

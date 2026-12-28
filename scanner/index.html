@@ -11,10 +11,12 @@
 <style>
 :root { --ink: #1f282d; --soft: #56626a; --line: #d3d8d8; --edge: #98a3a8; --shade: #f3f5f4; --relief: #dfe2e1; --bank: #bf451c; --ditch: #2f56ad; --alarm: #a3123a; --site: #7b1fa2; }
 html, body { height: 100%; margin: 0; overflow: hidden; background: #fff; }
+html:has(#app.cell), body:has(#app.cell) { height: auto; }
 #app { position: fixed; inset: 0; display: grid; grid-template-columns: minmax(0, 1fr) 372px; color: var(--ink); background: #fff; font: 16px/1.4 "Barlow Semi Condensed", "Avenir Next Condensed", "Roboto Condensed", system-ui, sans-serif; }
 #app.cell { position: relative; height: 480px; grid-template-columns: minmax(0, 1fr) 340px; }
 #app * { box-sizing: border-box; }
 #app p, #app h1, #app h2 { margin: 0; font: inherit; }
+#app h1, #app h2 { color: inherit; }
 #app a { color: var(--ditch); }
 #app [hidden] { display: none !important; }
 #app :focus-visible { outline: 3px solid var(--ditch); outline-offset: 2px; }
